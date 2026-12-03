@@ -172,9 +172,20 @@ type Options struct {
 	// Custom parse functions for different types.
 	FuncMap map[reflect.Type]ParserFunc
 
-	// Used internally. maps the env variable key to its resolved string value.
-	// (for env var expansion)
+	// Used internally. rawEnvVars maps every key to its raw, unexpanded value
+	// (the environment value or the declared default). It is fully populated
+	// before any expansion happens, so an expansion never depends on the order
+	// in which fields are declared.
 	rawEnvVars map[string]string
+
+	// Used internally. expandedEnvVars caches values after expansion. A value
+	// is expanded exactly once per Parse, even when several fields share a key.
+	expandedEnvVars map[string]string
+
+	// Used internally. unsetKeys collects every key flagged with the unset
+	// option. The keys are removed from the process environment, Environment
+	// and the internal views together, only after the whole parse finished.
+	unsetKeys map[string]struct{}
 }
 
 // expand replaces ${var} or $var in val, expanding the values it refers to
@@ -209,6 +220,8 @@ func optionsWithEnvironment(env map[string]string) Options {
 		Environment:         env,
 		FuncMap:             defaultTypeParsers(),
 		rawEnvVars:          make(map[string]string),
+		expandedEnvVars:     make(map[string]string),
+		unsetKeys:           make(map[string]struct{}),
 	}
 }
 
@@ -272,6 +285,8 @@ func optionsWithSliceEnvPrefix(opts Options, index int) Options {
 		SetDefaultsForZeroValuesOnly: opts.SetDefaultsForZeroValuesOnly,
 		FuncMap:                      opts.FuncMap,
 		rawEnvVars:                   opts.rawEnvVars,
+		expandedEnvVars:              opts.expandedEnvVars,
+		unsetKeys:                    opts.unsetKeys,
 	}
 }
 
@@ -288,6 +303,8 @@ func optionsWithEnvPrefix(field reflect.StructField, opts Options) Options {
 		SetDefaultsForZeroValuesOnly: opts.SetDefaultsForZeroValuesOnly,
 		FuncMap:                      opts.FuncMap,
 		rawEnvVars:                   opts.rawEnvVars,
+		expandedEnvVars:              opts.expandedEnvVars,
+		unsetKeys:                    opts.unsetKeys,
 	}
 }
 
@@ -376,6 +393,12 @@ func parseInternal(v interface{}, processField processFieldFn, opts Options) err
 }
 
 func doParse(ref reflect.Value, processField processFieldFn, opts Options) error {
+	// First pass: collect the raw, unexpanded value of every key and remember
+	// which keys must be unset. Expansion in the second pass reads this table
+	// instead of whatever happened to be cached by an earlier field, so the
+	// result no longer depends on declaration order.
+	collectRawValues(ref, opts)
+
 	refType := ref.Type()
 
 	var agrErr AggregateError
@@ -393,11 +416,114 @@ func doParse(ref reflect.Value, processField processFieldFn, opts Options) error
 		}
 	}
 
-	if len(agrErr.Errors) == 0 {
-		return nil
+	if len(agrErr.Errors) != 0 {
+		return agrErr
 	}
 
-	return agrErr
+	// Third pass: only remove variables after every field has been written,
+	// so an expansion earlier in the struct can still read them. The three
+	// views are cleaned together, otherwise a second Parse would resolve the
+	// key from a stale cached value.
+	applyUnset(opts)
+
+	return nil
+}
+
+// collectRawValues walks every field the same way doParseField does and
+// stores each key's raw value (the environment value or the declared default)
+// in opts.rawEnvVars before any value is expanded or written.
+func collectRawValues(ref reflect.Value, opts Options) {
+	refType := ref.Type()
+	for i := 0; i < refType.NumField(); i++ {
+		refField := ref.Field(i)
+		refTypeField := refType.Field(i)
+
+		if !refField.CanSet() {
+			continue
+		}
+		if refField.Kind() == reflect.Pointer && refField.Elem().Kind() == reflect.Struct && !refField.IsNil() {
+			collectRawValues(refField.Elem(), optionsWithEnvPrefix(refTypeField, opts))
+			continue
+		}
+		if refField.Kind() == reflect.Struct && refField.CanAddr() && refField.Type().Name() == "" {
+			collectRawValues(refField, optionsWithEnvPrefix(refTypeField, opts))
+			continue
+		}
+
+		params, err := parseFieldParams(refTypeField, opts)
+		if err != nil || params.Ignored {
+			continue
+		}
+
+		if params.OwnKey != "" {
+			if _, ok := opts.rawEnvVars[params.Key]; !ok {
+				raw, _ := getRaw(params, opts)
+				opts.rawEnvVars[params.Key] = raw
+			}
+			if params.Unset {
+				opts.unsetKeys[params.Key] = struct{}{}
+			}
+		}
+
+		switch {
+		case refField.Kind() == reflect.Struct:
+			collectRawValues(refField, optionsWithEnvPrefix(refTypeField, opts))
+		case isSliceOfStructs(refTypeField) && !isScalarSliceBinding(refTypeField, params, opts):
+			collectSliceRawValues(refField, optionsWithEnvPrefix(refTypeField, opts))
+		}
+	}
+}
+
+// collectSliceRawValues mirrors doParseSlice's index discovery so that keys
+// belonging to struct slices (including envPrefix slices) are pre-collected.
+func collectSliceRawValues(ref reflect.Value, opts Options) {
+	if opts.Prefix != "" && !strings.HasSuffix(opts.Prefix, string(underscore)) {
+		opts.Prefix += string(underscore)
+	}
+
+	var environments []string
+	for environment := range opts.Environment {
+		if strings.HasPrefix(environment, opts.Prefix) {
+			environments = append(environments, environment)
+		}
+	}
+
+	if len(environments) == 0 {
+		return
+	}
+
+	counter := 0
+	for finished := false; !finished; {
+		finished = true
+		prefix := fmt.Sprintf("%s%d%c", opts.Prefix, counter, underscore)
+		for _, variable := range environments {
+			if strings.HasPrefix(variable, prefix) {
+				counter++
+				finished = false
+				break
+			}
+		}
+	}
+
+	for i := 0; i < counter; i++ {
+		sliceType := ref.Type()
+		if sliceType.Kind() == reflect.Pointer {
+			sliceType = sliceType.Elem()
+		}
+		item := reflect.New(sliceType.Elem()).Elem()
+		collectRawValues(item, optionsWithSliceEnvPrefix(opts, i))
+	}
+}
+
+// applyUnset removes every flagged key from the process environment and from
+// every view a later Parse could read, so the variable is gone for good.
+func applyUnset(opts Options) {
+	for key := range opts.unsetKeys {
+		os.Unsetenv(key)
+		delete(opts.Environment, key)
+		delete(opts.rawEnvVars, key)
+		delete(opts.expandedEnvVars, key)
+	}
 }
 
 func doParseField(
@@ -657,30 +783,47 @@ func parseFieldParams(field reflect.StructField, opts Options) (FieldParams, err
 	return result, nil
 }
 
-func get(fieldParams FieldParams, opts Options) (val string, isDefault bool, err error) {
-	var exists bool
+// getRaw resolves a field's raw string value without expanding it. It is used
+// by the first pass so that every key is known before any expansion runs.
+func getRaw(fieldParams FieldParams, opts Options) (val string, isDefault bool) {
+	val, _, isDefault = getOr(
+		fieldParams.Key,
+		fieldParams.DefaultValue,
+		fieldParams.HasDefaultValue,
+		opts.Environment,
+	)
+	return val, isDefault
+}
 
-	val, exists, isDefault = getOr(
+// get resolves a field's value during the second pass. The raw value is read
+// from the table populated by the first pass, expansion is cached per key, and
+// unset is deferred to applyUnset instead of touching the environment here.
+func get(fieldParams FieldParams, opts Options) (val string, isDefault bool, err error) {
+	_, exists, isDefault := getOr(
 		fieldParams.Key,
 		fieldParams.DefaultValue,
 		fieldParams.HasDefaultValue,
 		opts.Environment,
 	)
 
-	if fieldParams.Expand {
-		visiting := map[string]bool{}
-		// A reference to this field's own key is a cycle, unless an earlier
-		// field with the same key already cached a value to read.
-		if opts.rawEnvVars[fieldParams.Key] == "" {
-			visiting[fieldParams.Key] = true
-		}
-		val = opts.expand(val, visiting)
+	val = opts.rawEnvVars[fieldParams.Key]
+	if fieldParams.OwnKey == "" {
+		// Fields without a key are not part of the pre-collected table.
+		val, _ = getRaw(fieldParams, opts)
 	}
-
-	opts.rawEnvVars[fieldParams.Key] = val
-
-	if fieldParams.Unset {
-		defer os.Unsetenv(fieldParams.Key)
+	if fieldParams.Expand {
+		if expanded, ok := opts.expandedEnvVars[fieldParams.Key]; ok {
+			val = expanded
+		} else {
+			visiting := map[string]bool{}
+			// A reference to this field's own key is treated as a cycle. When
+			// another field sharing the key declared a plain value first, the
+			// pre-collected raw table holds that value instead, so it still
+			// expands.
+			visiting[fieldParams.Key] = true
+			val = opts.expand(val, visiting)
+			opts.expandedEnvVars[fieldParams.Key] = val
+		}
 	}
 
 	if fieldParams.Required && !exists && fieldParams.OwnKey != "" {

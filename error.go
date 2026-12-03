@@ -1,6 +1,7 @@
 package env
 
 import (
+	"errors"
 	"fmt"
 	"reflect"
 	"strings"
@@ -49,9 +50,20 @@ func (e AggregateError) Unwrap() []error {
 // Is conforms with errors.Is.
 func (e AggregateError) Is(err error) bool {
 	for _, ie := range e.Errors {
-		if reflect.TypeOf(ie) == reflect.TypeOf(err) {
-			return true
+		if reflect.TypeOf(ie) != reflect.TypeOf(err) {
+			continue
 		}
+		// Errors without their own Is method keep the historical type-only
+		// match, so a zero-value target (e.g. ParseError{}) still matches.
+		// Types with an Is method (VarIsNotSetError, EmptyVarError) get to
+		// compare their own fields, e.g. the offending key.
+		if _, hasIs := ie.(interface{ Is(error) bool }); hasIs {
+			if errors.Is(ie, err) {
+				return true
+			}
+			continue
+		}
+		return true
 	}
 	return false
 }
@@ -125,6 +137,17 @@ func (e VarIsNotSetError) Error() string {
 	return fmt.Sprintf(`required environment variable %q is not set`, e.Key)
 }
 
+// Is conforms with errors.Is. An error with an empty Key matches any
+// VarIsNotSetError (the type-only check), while a populated Key only matches
+// the same key, so callers can tell which variable was missing.
+func (e VarIsNotSetError) Is(err error) bool {
+	other, ok := err.(VarIsNotSetError)
+	if !ok {
+		return false
+	}
+	return other.Key == "" || other.Key == e.Key
+}
+
 // EmptyEnvVarError occurs when the variable which must be not empty is existing but has an empty value
 //
 // Deprecated: use EmptyVarError.
@@ -141,6 +164,17 @@ func newEmptyVarError(key string) error {
 
 func (e EmptyVarError) Error() string {
 	return fmt.Sprintf("environment variable %q should not be empty", e.Key)
+}
+
+// Is conforms with errors.Is. An error with an empty Key matches any
+// EmptyVarError (the type-only check), while a populated Key only matches the
+// same key.
+func (e EmptyVarError) Is(err error) bool {
+	other, ok := err.(EmptyVarError)
+	if !ok {
+		return false
+	}
+	return other.Key == "" || other.Key == e.Key
 }
 
 // LoadFileContentError occurs when it's impossible to load the value from the file.

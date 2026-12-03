@@ -692,7 +692,9 @@ func TestParsesEnvInnerFailsMultipleErrors(t *testing.T) {
 	isErrorWithMessage(t, err, `env: required environment variable "NAME" is not set; parse error on field "Number" of type "int": strconv.ParseInt: parsing "not-a-number": invalid syntax; required environment variable "AGE" is not set`)
 	isTrue(t, errors.Is(err, ParseError{}))
 	isTrue(t, errors.Is(err, VarIsNotSetError{}))
-	isTrue(t, errors.Is(err, VarIsNotSetError{}))
+	isTrue(t, errors.Is(err, VarIsNotSetError{Key: "NAME"}))
+	isTrue(t, errors.Is(err, VarIsNotSetError{Key: "AGE"}))
+	isFalse(t, errors.Is(err, VarIsNotSetError{Key: "NUMBER"}))
 }
 
 func TestParsesEnvInnerNil(t *testing.T) {
@@ -974,6 +976,8 @@ func TestErrorRequiredNotSet(t *testing.T) {
 	err := Parse(&config{})
 	isErrorWithMessage(t, err, `env: required environment variable "IS_REQUIRED" is not set`)
 	isTrue(t, errors.Is(err, VarIsNotSetError{}))
+	isTrue(t, errors.Is(err, VarIsNotSetError{Key: "IS_REQUIRED"}))
+	isFalse(t, errors.Is(err, VarIsNotSetError{Key: "OTHER"}))
 }
 
 func TestNoErrorNotEmptySet(t *testing.T) {
@@ -1000,6 +1004,8 @@ func TestErrorNotEmptySet(t *testing.T) {
 	err := Parse(&config{})
 	isErrorWithMessage(t, err, `env: environment variable "IS_REQUIRED" should not be empty`)
 	isTrue(t, errors.Is(err, EmptyVarError{}))
+	isTrue(t, errors.Is(err, EmptyVarError{Key: "IS_REQUIRED"}))
+	isFalse(t, errors.Is(err, EmptyVarError{Key: "OTHER"}))
 }
 
 func TestErrorRequiredAndNotEmptySet(t *testing.T) {
@@ -1010,6 +1016,7 @@ func TestErrorRequiredAndNotEmptySet(t *testing.T) {
 	err := Parse(&config{})
 	isErrorWithMessage(t, err, `env: environment variable "IS_REQUIRED" should not be empty`)
 	isTrue(t, errors.Is(err, EmptyVarError{}))
+	isTrue(t, errors.Is(err, EmptyVarError{Key: "IS_REQUIRED"}))
 }
 
 func TestErrorRequiredNotSetWithDefault(t *testing.T) {
@@ -1127,6 +1134,23 @@ func TestParseExpandReadsEarlierFieldWithSameKey(t *testing.T) {
 	isEqual(t, 3000, cfg.Port)
 }
 
+func TestParseExpandCachesSharedKey(t *testing.T) {
+	// Two expand fields bound to the same key are expanded once and read the
+	// same cached value instead of re-expanding against an emptied table.
+	type config struct {
+		First  string `env:"SHARED,expand" envDefault:"${INNER}"`
+		Second string `env:"SHARED,expand" envDefault:"${INNER}"`
+		Inner  string `env:"INNER" envDefault:"inner-value"`
+	}
+
+	var cfg config
+	isNoErr(t, ParseWithOptions(&cfg, Options{Environment: map[string]string{}}))
+
+	isEqual(t, "inner-value", cfg.First)
+	isEqual(t, "inner-value", cfg.Second)
+	isEqual(t, "inner-value", cfg.Inner)
+}
+
 func TestParseUnsetRequireOptions(t *testing.T) {
 	type config struct {
 		Password string `env:"PASSWORD,unset,required"`
@@ -1136,6 +1160,7 @@ func TestParseUnsetRequireOptions(t *testing.T) {
 	err := Parse(&cfg)
 	isErrorWithMessage(t, err, `env: required environment variable "PASSWORD" is not set`)
 	isTrue(t, errors.Is(err, VarIsNotSetError{}))
+	isTrue(t, errors.Is(err, VarIsNotSetError{Key: "PASSWORD"}))
 	t.Setenv("PASSWORD", "superSecret")
 	isNoErr(t, Parse(&cfg))
 
@@ -1143,6 +1168,118 @@ func TestParseUnsetRequireOptions(t *testing.T) {
 	unset, exists := os.LookupEnv("PASSWORD")
 	isEqual(t, "", unset)
 	isEqual(t, false, exists)
+}
+
+func TestParseExpandOrderIndependent(t *testing.T) {
+	// The expanded field is declared first, while the variable providing its
+	// value only has an envDefault and is declared later. Expansion must read
+	// the pre-collected raw value instead of depending on declaration order.
+	type config struct {
+		First string `env:"FIRST,expand" envDefault:"${LATER}"`
+		Later string `env:"LATER" envDefault:"later-value"`
+		Self  string `env:"SELF,expand" envDefault:"${SELF}"`
+	}
+
+	var cfg config
+	isNoErr(t, ParseWithOptions(&cfg, Options{Environment: map[string]string{}}))
+
+	isEqual(t, "later-value", cfg.First)
+	isEqual(t, "later-value", cfg.Later)
+	isEqual(t, "", cfg.Self)
+}
+
+func TestParseUnsetClearsEveryView(t *testing.T) {
+	type config struct {
+		Secret string `env:"UNSET_SECRET,unset"`
+		Reader string `env:"UNSET_SECRET"`
+	}
+
+	// Reusing the same Options across two Parses is what exposes a stale
+	// Environment or rawEnvVars entry.
+	opts := Options{Environment: map[string]string{"UNSET_SECRET": "topsecret"}}
+
+	first := config{}
+	isNoErr(t, ParseWithOptions(&first, opts))
+	isEqual(t, "topsecret", first.Secret)
+
+	_, exists := opts.Environment["UNSET_SECRET"]
+	isEqual(t, false, exists)
+
+	second := config{}
+	isNoErr(t, ParseWithOptions(&second, opts))
+	isEqual(t, "", second.Secret)
+	isEqual(t, "", second.Reader)
+}
+
+func TestParseUnsetSecondParseUsesDefault(t *testing.T) {
+	type config struct {
+		Secret string `env:"UNSET_WITH_DEFAULT,unset" envDefault:"fallback"`
+	}
+
+	opts := Options{Environment: map[string]string{"UNSET_WITH_DEFAULT": "topsecret"}}
+
+	first := config{}
+	isNoErr(t, ParseWithOptions(&first, opts))
+	isEqual(t, "topsecret", first.Secret)
+
+	// After unset, a second Parse must resolve the default rather than a value
+	// left behind in Environment or the internal raw/expanded views.
+	second := config{}
+	isNoErr(t, ParseWithOptions(&second, opts))
+	isEqual(t, "fallback", second.Secret)
+}
+
+func TestParseUnsetRunsAfterExpansion(t *testing.T) {
+	// The unset variable is referenced by an expansion declared earlier, so it
+	// must still be available while values are written and only removed once
+	// the whole parse finished.
+	type config struct {
+		Consumer string `env:"CONSUMER,expand" envDefault:"${UNSET_TOKEN}"`
+		Token    string `env:"UNSET_TOKEN,unset" envDefault:"token-value"`
+	}
+
+	var cfg config
+	isNoErr(t, ParseWithOptions(&cfg, Options{Environment: map[string]string{}}))
+
+	isEqual(t, "token-value", cfg.Consumer)
+	isEqual(t, "token-value", cfg.Token)
+	_, exists := os.LookupEnv("UNSET_TOKEN")
+	isEqual(t, false, exists)
+}
+
+func TestVarIsNotSetErrorIsMatchesKey(t *testing.T) {
+	type config struct {
+		Name  string `env:"KEY_NAME,required"`
+		Other string `env:"KEY_OTHER,required"`
+	}
+
+	err := Parse(&config{})
+	isErrorWithMessage(t, err, `env: required environment variable "KEY_NAME" is not set; required environment variable "KEY_OTHER" is not set`)
+
+	// Type-only checks keep working for callers without a key.
+	isTrue(t, errors.Is(err, VarIsNotSetError{}))
+	// A concrete key identifies the offending variable.
+	isTrue(t, errors.Is(err, VarIsNotSetError{Key: "KEY_NAME"}))
+	isTrue(t, errors.Is(err, VarIsNotSetError{Key: "KEY_OTHER"}))
+	isFalse(t, errors.Is(err, VarIsNotSetError{Key: "MISSING"}))
+	// The keyed error is still distinct from the empty-variable error.
+	isFalse(t, errors.Is(err, EmptyVarError{}))
+	isFalse(t, errors.Is(err, EmptyVarError{Key: "KEY_NAME"}))
+}
+
+func TestEmptyVarErrorIsMatchesKey(t *testing.T) {
+	t.Setenv("EMPTY_KEY", "")
+	type config struct {
+		Value string `env:"EMPTY_KEY,notEmpty"`
+	}
+
+	err := Parse(&config{})
+	isErrorWithMessage(t, err, `env: environment variable "EMPTY_KEY" should not be empty`)
+
+	isTrue(t, errors.Is(err, EmptyVarError{}))
+	isTrue(t, errors.Is(err, EmptyVarError{Key: "EMPTY_KEY"}))
+	isFalse(t, errors.Is(err, EmptyVarError{Key: "OTHER"}))
+	isFalse(t, errors.Is(err, VarIsNotSetError{Key: "EMPTY_KEY"}))
 }
 
 func TestCustomParser(t *testing.T) {
@@ -1555,6 +1692,7 @@ func TestFileNoParamRequired(t *testing.T) {
 	err := Parse(&config{})
 	isErrorWithMessage(t, err, `env: required environment variable "SECRET_KEY" is not set`)
 	isTrue(t, errors.Is(err, VarIsNotSetError{}))
+	isTrue(t, errors.Is(err, VarIsNotSetError{Key: "SECRET_KEY"}))
 }
 
 func TestFileBadFile(t *testing.T) {
@@ -1645,10 +1783,14 @@ func TestRequiredIfNoDefOption(t *testing.T) {
 		err := ParseWithOptions(&cfg, Options{RequiredIfNoDef: true})
 		isErrorWithMessage(t, err, `env: required environment variable "NAME" is not set; required environment variable "FRUIT" is not set`)
 		isTrue(t, errors.Is(err, VarIsNotSetError{}))
+		isTrue(t, errors.Is(err, VarIsNotSetError{Key: "NAME"}))
+		isTrue(t, errors.Is(err, VarIsNotSetError{Key: "FRUIT"}))
+		isFalse(t, errors.Is(err, VarIsNotSetError{Key: "GENRE"}))
 		t.Setenv("NAME", "John")
 		err = ParseWithOptions(&cfg, Options{RequiredIfNoDef: true})
 		isErrorWithMessage(t, err, `env: required environment variable "FRUIT" is not set`)
 		isTrue(t, errors.Is(err, VarIsNotSetError{}))
+		isTrue(t, errors.Is(err, VarIsNotSetError{Key: "FRUIT"}))
 	})
 
 	t.Run("all set", func(t *testing.T) {
@@ -1681,6 +1823,8 @@ func TestRequiredIfNoDefNested(t *testing.T) {
 		err := ParseWithOptions(&cfg, Options{RequiredIfNoDef: true})
 		isErrorWithMessage(t, err, `env: required environment variable "SERVER_PORT" is not set`)
 		isTrue(t, errors.Is(err, VarIsNotSetError{}))
+		isTrue(t, errors.Is(err, VarIsNotSetError{Key: "SERVER_PORT"}))
+		isFalse(t, errors.Is(err, VarIsNotSetError{Key: "SERVER_HOST"}))
 	})
 
 	t.Run("all set", func(t *testing.T) {
@@ -2263,6 +2407,8 @@ func TestIssue298ErrorNestedFieldRequiredNotSet(t *testing.T) {
 	err := Parse(&cfg)
 	isErrorWithMessage(t, err, `env: required environment variable "FOO_0_STR" is not set`)
 	isTrue(t, errors.Is(err, VarIsNotSetError{}))
+	isTrue(t, errors.Is(err, VarIsNotSetError{Key: "FOO_0_STR"}))
+	isFalse(t, errors.Is(err, VarIsNotSetError{Key: "FOO_0_NUM"}))
 }
 
 func TestIssue320(t *testing.T) {
